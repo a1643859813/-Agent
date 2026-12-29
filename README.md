@@ -16,22 +16,47 @@
 
 ## 系统架构
 
+一次请求由 `AgentRuntime` 串起。模型决定下一步，工具在本地执行；后台任务完成后，结果回到发起任务的会话。
+
 ```mermaid
-flowchart TD
-    Input["用户输入"] --> Claim{"会话空闲且无积压？"}
-    Claim -->|否| Queue["按到达顺序排队"]
-    Queue -->|空闲后取队首| Run
-    Claim -->|是| Run["读取会话快照，追加输入"]
-    Run --> Context["召回记忆，按预算压缩并组装上下文"]
-    Context --> Model{"DeepSeek 返回什么？"}
-    Model -->|最终回答| Finish["保存会话，释放执行权"]
-    Model -->|工具调用| Tools["校验参数并执行工具"]
-    Tools --> Result["将结果或错误写回上下文"]
-    Result -->|未达轮次上限| Context
-    Result -->|达到上限| Finish
-    Tools -.->|后台搜索| Worker["线程池执行任务"]
-    Worker --> Event["将完成事件写入原会话"]
+flowchart TB
+    CLI(["命令行 · main.py<br/>用户输入 / 会话切换 / 流式输出"])
+    CLI <-->|请求与回复| RT
+
+    subgraph Loop["01　AgentRuntime · 每次请求最多 5 轮"]
+        RT["会话调度<br/>排队 / 释放 / 调用追踪"]
+        CTX["上下文组装<br/>记忆召回 / 按轮压缩"]
+        LLM["DeepSeekClient<br/>模型请求 / 响应解析"]
+        RT --> CTX
+        CTX -->|消息 + 工具 Schema| LLM
+        LLM -->|最终回答| RT
+    end
+
+    subgraph Tools["02　工具执行"]
+        REG["ToolRegistry<br/>参数校验 / 工具分发"]
+        SYNC["同步工具<br/>calculator · search · todo"]
+        ASYNC["AsyncTaskManager<br/>background_search · task_control"]
+        REG --> SYNC
+        REG --> ASYNC
+    end
+
+    DB[("03　JsonStore · 本地持久化<br/>用户级：长期记忆<br/>会话级：历史、摘要、待办、队列与事件")]
+    LLM -->|工具调用| REG
+    REG -->|结果、错误或任务 ID| CTX
+    RT <-->|会话状态| DB
+    ASYNC -.->|完成、失败或取消事件| DB
+
+    classDef entry fill:#172B4D,stroke:#172B4D,color:#FFFFFF
+    classDef core fill:#EAF2FF,stroke:#5485CF,color:#173B70
+    classDef tool fill:#E5F7F1,stroke:#31967E,color:#104F44
+    classDef data fill:#FFF3DC,stroke:#C78A2F,color:#68400B
+    class CLI entry
+    class RT,CTX,LLM core
+    class REG,SYNC,ASYNC tool
+    class DB data
 ```
+
+**实线**表示请求处理和状态读写，**虚线**表示异步通知。以后台搜索为例，当前轮先拿到 `task_id`，无需等待搜索结束。任务完成后，当前窗口即时显示通知；其他窗口的通知在切回时显示。
 
 ## 快速开始
 
