@@ -1,118 +1,86 @@
-# Minimal Agent Runtime V3（Python + DeepSeek）
+# Minimal Agent Runtime
 
-一个不依赖 LangGraph、OpenHands、OpenClaw 等 Agent 框架的最小可用 Agent。Agent 的主循环、工具注册与执行、session 管理、context 组装、记忆和状态持久化均由本项目代码实现；DeepSeek 仅负责基于上下文和工具 Schema 做模型推理。
+用 Python 标准库实现的命令行 Agent，不依赖现成的 Agent 框架。DeepSeek 根据对话和工具 Schema 决定直接回答还是调用工具；本地 Runtime 负责执行工具、回传结果、管理会话和控制循环。
 
-**代码链接**：[GitHub · a1643859813/-Agent](https://github.com/a1643859813/-Agent)
+**Python 3.10+ · 5 个工具 · 117 条离线测试通过 · 5 条真实 API 测试通过**（开发阶段验证，真实接口测试默认关闭）
 
-**README**：[运行方式](#运行方式) · [系统设计](#系统设计) · [Memory 的召回时机与放置方式](#context-与-memory-设计) · [测试](#测试)
+[快速开始](#快速开始) · [运行示例](#运行示例) · [系统设计](#系统设计) · [Memory 召回与放置](#memory-召回与放置) · [测试与验证](#测试)
 
-**开发记录**：[AI Prompt 与问题解决记录](AI_PROMPT_AND_NOTES.md)
+**提交材料**：[AI Prompt 与问题解决记录](AI_PROMPT_AND_NOTES.md) · [架构设计第 4 题：Agent 的幂等性与重试设计](ARCHITECTURE_DESIGN.md)
 
-**架构设计题**：[第 4 题：Agent 的幂等性与重试设计](ARCHITECTURE_DESIGN.md)
+## 核心功能
 
-> 请勿将真实 API Key 写入代码或提交到 GitHub。运行时从环境变量或本地 `.env` 读取，仓库只提供 [.env.example](.env.example) 配置模板。
+- **多轮工具调用**：支持直接回答、连续调用工具和基于上次结果追问。终端输出每轮决策、工具参数、结果和异常。
+- **会话隔离与记忆**：同一用户可切换多个会话。对话和待办按会话隔离，明确要求记住的偏好可跨会话召回。
+- **长对话与后台任务**：按完整轮次压缩旧消息，单独保留工具记录。后台搜索返回任务编号，支持查询、取消和完成通知。
 
-## 功能概览
+## 系统架构
 
-- 真实 DeepSeek OpenAI-compatible Chat Completions API，默认模型为 `deepseek-v4-flash`。
-- 自建 Agent Loop：用户输入 → 模型直接回答或请求工具 → 本地执行工具 → 将工具结果回传模型 → 最终回答。
-- 工具注册中心：每个工具都有名称、描述和 JSON Schema；内置 `calculator`、离线 mock `search`、会话隔离的 `todo`，并支持异步 `background_search` / `task_control`。
-- 用户和会话隔离：以 `(user_id, session_id)` 保存短期会话和待办，用户 A 的两个窗口互不影响。
-- 显式长期记忆、最近消息窗口、结构化摘要、最大工具轮次限制和工具/模型异常处理。
-- 每次请求提供结构化 trace；同一 session 忙碌时，新输入进入 FIFO 队列。
-- 异步任务立即返回 `task_id`，完成、失败或取消后把事件写入所属 session；查询与取消均受 user/session 权限约束。
-
-## 目录结构
-
-```text
-main.py                  # 命令行入口
-src/
-  runtime.py             # Agent Loop、工具调用、执行状态和排队
-  context.py             # 输入预算、按轮次压缩和工具结果精简
-  llm.py                 # DeepSeek 客户端、function-call / JSON 调用解析
-  tools.py               # 工具定义、Schema 注册、参数校验与执行
-  store.py               # 本地 JSON 持久化、session、memory、todo
-  tasks.py               # 异步任务、完成事件和协作式取消
-tests/                   # 离线测试、回归矩阵和真实 API 回归测试
-data/agent_state.json    # 运行时自动生成的本地状态（不提交）
+```mermaid
+flowchart TD
+    Input["用户输入"] --> Claim{"会话空闲且无积压？"}
+    Claim -->|否| Queue["按到达顺序排队"]
+    Queue -->|空闲后取队首| Run
+    Claim -->|是| Run["读取会话快照，追加输入"]
+    Run --> Context["召回记忆，按预算压缩并组装上下文"]
+    Context --> Model{"DeepSeek 返回什么？"}
+    Model -->|最终回答| Finish["保存会话，释放执行权"]
+    Model -->|工具调用| Tools["校验参数并执行工具"]
+    Tools --> Result["将结果或错误写回上下文"]
+    Result -->|未达轮次上限| Context
+    Result -->|达到上限| Finish
+    Tools -.->|后台搜索| Worker["线程池执行任务"]
+    Worker --> Event["将完成事件写入原会话"]
 ```
 
-## 运行方式
+## 快速开始
 
-### 1. 环境要求
+安装 Python 3.10 或更高版本即可，无需安装第三方包。没有 API Key 也可以直接[运行离线测试](#测试)。
 
-- Python 3.10+。
-- 可访问 DeepSeek API 的 API Key。
-- 主程序和测试仅依赖 Python 标准库，无需安装第三方包。
-
-### 2. 配置真实 API
-
-首次运行时复制示例。已有 `.env` 的用户可以直接沿用原配置，跳过复制。
+在仓库根目录打开 PowerShell。首次运行时复制配置模板，已有 `.env` 则跳过此步：
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-编辑 `.env`，填写自己的 Key；不要提交该文件：
-
-```dotenv
-DEEPSEEK_API_KEY=
-DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_MODEL=deepseek-v4-flash
-AGENT_STREAM=1
-AGENT_INPUT_BUDGET=8192
-```
-
-### 3. 启动
+在本地 `.env` 中填写 `DEEPSEEK_API_KEY`，也可以通过环境变量提供。请勿提交真实密钥或本地状态文件。默认使用 `deepseek-v4-flash`，交互式对话会调用真实接口并消耗额度。
 
 ```powershell
 python main.py
 ```
 
-程序会依次询问 `user id` 和 `session id`。例如，在 `user-a/window-1` 中添加待办，在 `user-a/window-2` 中添加另一条待办，两组数据彼此隔离。输入 `/quit` 或 `/exit` 退出。
+首次启动时，连续按两次回车使用默认的 `user-a` 和 `window-1`。用 `/session ID` 切换会话，输入 `/quit` 或 `/exit` 退出。重启后输入相同的用户和会话 ID 即可接续对话。
 
-可尝试：
+## 运行示例
+
+以下示例从两个空会话开始，省略了 `trace>` 日志，模型措辞可能不同。
 
 ```text
-必须使用 calculator 工具计算 (12+8)/2
-添加待办：准备周报
-列出我的待办
-记住：我偏好 Java 示例
-/session window-2
-列出我的待办
-/session window-1
-使用 background_search 搜索 Agent，延迟 2 秒
+[window-1] you> 用 calculator 计算 17 × 19
+agent> 323
+
+[window-1] you> 用 calculator 把上次结果加 8
+agent> 331
+
+[window-1] you> 添加待办：准备周报
+agent> 已添加待办：准备周报。
+
+[window-1] you> /session window-2
+[window-2] you> 列出我的待办
+agent> 当前没有待办事项。
+
+[window-2] you> /session window-1
+[window-1] you> 列出我的待办
+agent> 1. 准备周报
 ```
+
+要验证模型确实调用了工具，可在第二次计算的日志中查找 `tool_success`，确认工具名为 `calculator`、结果为 `331`。要体验异步通知，可输入「使用 background_search 搜索 Agent，延迟 2 秒」。
 
 ## 系统设计
 
-```mermaid
-flowchart TD
-    CLI["main.py · 输入或切换会话"] --> Claim{"JsonStore.claim_session"}
-    Claim -->|忙碌或有积压| Queue["FIFO · pending_inputs"]
-    Queue -->|空闲后 drain_next| Run
-    Claim -->|空闲| Run["AgentRuntime · 获取历史快照并追加输入"]
-    Run --> Budget["召回用户记忆并估算输入预算"]
-    Budget --> Compress["按需压缩历史轮次 · 对话摘要与工具记录"]
-    Compress --> Context{"完整当前轮能否放入预算"}
-    Context -->|超限| Finish
-    Context -->|可以| Client["DeepSeekClient · SSE 或整包回复"]
-    Client --> Parse{"解析模型响应"}
-    Parse -->|回答或错误| Finish["保存历史和本次结果 · 恢复 idle"]
-    Parse -->|工具调用| Tools["waiting_tool · ToolRegistry.execute"]
-    Tools --> Sync["calculator / search / todo"]
-    Tools --> Async["background_search / task_control"]
-    Sync --> Group["合并调用与结果 · 恢复 running"]
-    Async -->|任务 ID 或状态| Group
-    Async -.-> Worker["后台线程池"]
-    Worker --> Events["保存所属会话事件"]
-    Events --> Notify["当前窗口即时显示 · 其他窗口切回后显示"]
-    Group --> Limit{"已达轮次上限"}
-    Limit -->|否| Budget
-    Limit -->|是| Finish
-```
+### Agent Loop 与工具注册
 
-### Agent Runtime 与工具循环
+[工具注册表](src/tools.py) 为每个工具提供名称、描述和参数 Schema。计算器使用 AST 白名单解析四则运算；`search` 和 `background_search` 使用模拟数据，不联网搜索。`todo` 管理当前会话的待办，`task_control` 查询或取消后台任务。
 
 `AgentRuntime.run()` 先占用目标 session，然后把用户消息写入该 session 的短期历史。每一轮根据当前 context 调用 `DeepSeekClient.stream_chat()` 或 `chat()`：
 
@@ -135,30 +103,25 @@ flowchart TD
 - 后台事件先落盘，再通知当前窗口。其他窗口的事件会等到切回后显示。工作线程和任务查询表只在进程内有效，重启后无法继续运行旧任务。
 - `background_search` 在后台线程运行并即时返回 `task_id`；完成事件只写入创建它的 session。`task_control` 不能跨 user/session 查询或取消任务，取消采用协作式取消信号。
 
-## Context 与 Memory 设计
+## Context 与 Memory
 
-### 短期上下文与压缩
+### 上下文组装与压缩
 
-每轮模型调用都重新组装 context，顺序固定为：
+每轮调用前，[Runtime](src/runtime.py) 先召回记忆并估算开销，再调用 [compress() 和 build_context()](src/context.py)。先压缩再组装，能让本轮请求直接使用刚生成的摘要。
 
 ```text
-System Prompt
-→ 与当前请求相关的长期记忆
-→ 结构化 session 摘要（如有）
-→ 早期工具记录（如有）
-→ 当前 session 最近消息与工具结果
+系统提示 → 用户记忆 → 会话摘要 → 早期工具记录 → 当前会话消息与工具结果
 ```
 
-每轮估算系统提示、工具 Schema、历史与候选记忆的输入开销。默认预算为 8192，按中文字符、英文片段和 JSON 符号估算，实际用量以模型计费为准。未达到阈值时保留全部未压缩消息。超过预算或超过 20 条消息时，保留约 10 条最近消息，按用户轮次切分，完整保留当前输入、调用和对应结果。当前轮单独超限时返回预算错误。
+`AGENT_INPUT_BUDGET` 默认值为 8192，估算时计入工具 Schema。预算允许且消息不超过 20 条时，保留全部未压缩消息。触发压缩后，以最近约 10 条消息为目标，按用户轮次切分，避免拆散当前轮的工具调用和结果。当前轮与必要配置仍超出预算时，返回错误并提示缩短输入。
 
 旧对话用模型提取目标、结论、未完成项和偏好，失败或摘要输入过长时改用文本摘录。工具单独处理，长结果保留关键字段和预览，历史保留最近 8 条工具记录。预算紧张时记忆、摘要、工具记录可能被截短或省略。压缩会丢失原文，待办仍可通过工具查询。
 
-### 长期 Memory：写入、召回与放置
+### Memory 召回与放置
 
-- **写入时机**：只在用户明确表达“记住……”时写入，避免 Agent 从普通闲聊中错误抽取偏好或敏感信息。
-- **隔离范围**：长期记忆以 `user_id` 为键，能跨该用户的多个 session 使用，但不会泄漏到其他用户。
-- **召回时机**：每次 Agent 组装模型 context 时，使用当前用户输入对该用户记忆做字符重叠排序，取前 3 条。当前版本以可解释、易测试的关键词 Top-K 实现；生产环境可替换为 embedding 检索、重排和置信度阈值。
-- **放置方式**：召回内容作为独立的 system message 放在 system prompt 之后、session 摘要之前，并标注当前用户指令优先。这既让模型可以利用跨窗口偏好，又避免长期记忆覆盖当前请求。
+- **写入**：输入通过预算检查后，只有以「记住」或「请记住」开头并带有内容的请求才写入长期记忆。例如「记住：我偏好 Java 示例」。
+- **召回**：每轮模型调用前，[JsonStore.recall()](src/store.py) 从当前 `user_id` 的记忆中，按与本次输入的字符重叠程度排序，最多取 3 条。切换会话后仍可使用同一用户的偏好。
+- **放置**：将召回内容作为独立的 `system` 消息放在系统提示之后、会话摘要之前，标明当前指令优先。预算不足时可截短或省略。
 
 ## 测试
 
@@ -171,7 +134,7 @@ $env:RUN_DEEPSEEK_REGRESSION='0'
 python -m unittest discover -s tests -v
 ```
 
-V3 共 117 条离线测试，其中 17 条 [新增用例](tests/test_v3.py) 覆盖多轮追问、预算、决策记录、异常参数、断流、队列恢复和异步通知等。默认发现 122 条测试，跳过 5 条付费测试。
+离线测试包括 [20 条核心用例](tests/test_runtime.py)、[80 条矩阵用例](tests/test_regression_matrix.py) 和 [17 条专项用例](tests/test_v3.py)，共 117 条。专项用例覆盖多轮追问、预算、决策记录、异常参数、断流、队列恢复和异步通知等。默认发现 122 条测试，跳过 5 条付费测试。
 
 ### 真实 DeepSeek API 回归测试
 
@@ -184,8 +147,27 @@ python -m unittest discover -s tests -p test_deepseek_regression.py -v
 
 这 5 条用例走真实流式接口，验证直接回答、计算器、实际新增待办、多轮计算追问，以及收到首个真实文本分片后主动中断消费并在同一会话重新提问。测试使用临时状态文件。测试结束后在 PowerShell 执行 `Remove-Item Env:RUN_DEEPSEEK_REGRESSION`，恢复默认离线模式。
 
-## 安全与提交说明
+## 设计取舍与局限性
 
-- 不提交 `.env`、API Key、`data/agent_state.json`、`__pycache__` 或临时文件。
-- `calculator` 使用 AST 白名单，而非 `eval`，只允许四则运算、括号和负号。
-- 搜索工具为 mock 数据，方便离线测试；真实 LLM API 仍用于 Agent 决策与 function calling。
+| 设计 | 选择与限制 |
+| --- | --- |
+| 本地 JSON 存储 | 便于查看和复现；同一状态文件仅支持单进程，用户 ID 用于数据分组，不提供身份认证。 |
+| 字符匹配召回 | 无需向量库，但可能漏掉同义表达。没有最低相关性阈值，零匹配的记忆也可能入选。 |
+| 输入预算与摘要 | 启发式估算与实际 Token 数有偏差，摘要不能还原原文。精确待办清单应重新调用工具查询。 |
+| 进程内线程池 | 无需外部任务服务；重启后可读取已保存的事件，但无法续跑未完成的任务。 |
+| 写操作与重试 | 不自动重放中断请求，但无法防止用户手动重试造成重复写入。[第 4 题](ARCHITECTURE_DESIGN.md) 讨论了持久化幂等方案，当前代码未实现。 |
+
+## 目录结构
+
+```text
+main.py                  # 命令行入口
+src/
+  runtime.py             # Agent Loop、工具调用、执行状态和排队
+  context.py             # 输入预算、按轮次压缩和工具结果精简
+  llm.py                 # DeepSeek 客户端、function-call / JSON 调用解析
+  tools.py               # 工具定义、Schema 注册、参数校验与执行
+  store.py               # 本地 JSON 持久化、session、memory、todo
+  tasks.py               # 异步任务、完成事件和协作式取消
+tests/                   # 离线测试、回归矩阵和真实 API 回归测试
+data/agent_state.json    # 运行时自动生成的本地状态（不提交）
+```
