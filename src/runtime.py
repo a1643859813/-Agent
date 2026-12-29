@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import re
-from threading import RLock
+from time import monotonic
 from typing import Any
 
+from .context import build_context, compact_result, compress, estimate
 from .store import JsonStore
 from .tools import ToolRegistry
 from .types import AgentResult
@@ -13,10 +14,13 @@ SYSTEM_PROMPT = """You are a concise helpful assistant. Use a tool whenever it i
 
 
 class AgentRuntime:
-    def __init__(self, client: Any, store: JsonStore, tools: ToolRegistry, max_turns: int = 5, recent_messages: int = 10) -> None:
+    def __init__(self, client: Any, store: JsonStore, tools: ToolRegistry, max_turns: int = 5, recent_messages: int = 10,
+                 input_budget: int = 8192, on_text=None) -> None:
         self.client, self.store, self.tools = client, store, tools
         self.max_turns, self.recent_messages = max_turns, recent_messages
-        self.lock = RLock()
+        if min(max_turns, recent_messages, input_budget) < 1:
+            raise ValueError("limits must be positive")
+        self.input_budget, self.on_text = input_budget, on_text
 
     def run(self, user_id: str, session_id: str, user_input: str) -> AgentResult:
         # 先占用 session。若已被另一个请求占用，则只入队，不并发修改上下文。
@@ -30,75 +34,94 @@ class AgentRuntime:
         return self._run_claimed(user_id, session_id, queued) if queued is not None else None
 
     def _run_claimed(self, user_id: str, session_id: str, user_input: str) -> AgentResult:
-        session = self.store.session(user_id, session_id)
+        session = self.store.snapshot(user_id, session_id)
+        outcome = "failed"
+        started = monotonic()
         trace: list[dict[str, Any]] = []
         try:
-            # “记住……”属于显式写入长期记忆，避免自动提取造成错误记忆。
-            remembered = self._explicit_memory(user_id, user_input)
+            remembered = None
             session["messages"].append({"role": "user", "content": user_input})
-            self._compress(session, trace)
+            schemas = self.tools.schemas()
 
             for turn in range(1, self.max_turns + 1):
                 # 每轮都重新组装 Context：记忆/摘要/最近消息会影响模型下一步决策。
-                messages = self._context(session, user_id, user_input)
-                trace.append({"event": "llm_request", "turn": turn, "message_count": len(messages)})
+                memories = self.store.recall(user_id, user_input)
+                fixed = estimate(schemas) + estimate({"role": "system", "content": SYSTEM_PROMPT})
+                fixed += sum(min(estimate(item), self.input_budget // 5)
+                             for item in (memories, session["summary"], session["tool_facts"]))
+                compress(session, self.client, trace, self.recent_messages, self.input_budget, fixed)
                 try:
-                    reply = self.client.chat(messages, self.tools.schemas())
-                except Exception as exc:
-                    return AgentResult(session_id, f"模型调用失败：{exc}", trace + [{"event": "llm_error", "error": str(exc)}])
+                    messages, cost = build_context(SYSTEM_PROMPT, session, memories, self.input_budget, schemas)
+                except ValueError as exc:
+                    if turn == 1:
+                        session = self.store.snapshot(user_id, session_id)
+                    return AgentResult(session_id, str(exc), trace + [{"event": "budget_error"}])
+                if turn == 1:
+                    remembered = self._explicit_memory(user_id, user_input)
+                request = {"event": "llm_request", "turn": turn, "message_count": len(messages),
+                           "estimated_input_tokens": cost}
+                trace.append(request)
 
+                def emit(chunk):
+                    if "first_text_ms" not in request:
+                        request["first_text_ms"] = round((monotonic() - started) * 1000)
+                    self.on_text(chunk)
+
+                try:
+                    if self.on_text:
+                        reply = self.client.stream_chat(messages, schemas, emit)
+                    else:
+                        reply = self.client.chat(messages, schemas)
+                except Exception as exc:
+                    partial = "first_text_ms" in request
+                    request["decision"] = "aborted"
+                    error = {"event": "llm_error", "error": str(exc), "partial_output": partial}
+                    prefix = "输出中断，已显示的文字不完整" if partial else "模型调用失败"
+                    return AgentResult(session_id, f"{prefix}：{exc}", trace + [error])
+
+                # 仅记录响应中可验证的动作，避免把推测的理由写入日志。
+                request["decision"] = "call_tools" if reply.tool_calls else "answer"
+                request["selected_tools"] = [call.name for call in reply.tool_calls]
+                if reply.tool_calls and reply.content:
+                    request["public_note"] = reply.content[:200]
                 if not reply.tool_calls:
                     # 没有工具调用即为最终回答，结束本轮 Agent Loop。
                     answer = reply.content or (f"我已记住：{remembered}" if remembered else "已完成。")
                     session["messages"].append({"role": "assistant", "content": answer})
+                    outcome = "completed"
                     return AgentResult(session_id, answer, trace)
 
-                session["messages"].append({"role": "assistant", "content": reply.content or "", "tool_calls": [{"id": c.id, "type": "function", "function": {"name": c.name, "arguments": json.dumps(c.arguments, ensure_ascii=False)}} for c in reply.tool_calls]})
+                self.store.tool_phase(user_id, session_id, True)
+                group = [{
+                    "role": "assistant", "content": reply.content or "",
+                    "tool_calls": [
+                        {"id": c.id, "type": "function", "function": {
+                            "name": c.name, "arguments": json.dumps(c.arguments, ensure_ascii=False)
+                        }} for c in reply.tool_calls
+                    ],
+                }]
                 for call in reply.tool_calls:
                     try:
                         # 工具异常会转成 tool result 回传给模型，而不是让整个 Agent 崩溃。
                         result: Any = self.tools.execute(call.name, call.arguments, {"user_id": user_id, "session_id": session_id})
-                        trace.append({"event": "tool_success", "tool": call.name, "arguments": call.arguments, "result": result})
+                        trace.append({"event": "tool_success", "tool": call.name, "tool_call_id": call.id,
+                                      "arguments": call.arguments, "result": result})
                     except Exception as exc:
                         result = {"error": str(exc)}
-                        trace.append({"event": "tool_error", "tool": call.name, "error": str(exc)})
-                    session["messages"].append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result, ensure_ascii=False)})
-                self._compress(session, trace)
+                        trace.append({"event": "tool_error", "tool": call.name, "tool_call_id": call.id,
+                                      "error": str(exc)})
+                    group.append({"role": "tool", "tool_call_id": call.id, "content": compact_result(result)})
+                session["messages"].extend(group)
+                self.store.tool_phase(user_id, session_id, False)
 
+            outcome = "limit"
             return AgentResult(session_id, "工具调用轮次已达到上限，请缩小问题后重试。", trace, stopped_by_limit=True)
         finally:
             # 无论成功、失败还是达到轮次上限，都释放 session，保证排队消息可继续执行。
-            self.store.save_session(session)
-            self.store.finish_session(user_id, session_id)
-
-    def _context(self, session: dict[str, Any], user_id: str, query: str) -> list[dict[str, Any]]:
-        messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
-        memories = self.store.recall(user_id, query)
-        if memories:
-            messages.append({"role": "system", "content": "Relevant user memory (may be stale; current user instruction wins):\n- " + "\n- ".join(memories)})
-        if session["summary"]:
-            # 摘要是旧历史的压缩表示，最近消息仍保留原文以支持自然追问。
-            messages.append({"role": "system", "content": "Structured session summary:\n" + session["summary"]})
-        messages.extend(session["messages"][-self.recent_messages:])
-        return messages
-
-    def _compress(self, session: dict[str, Any], trace: list[dict[str, Any]]) -> None:
-        messages = session["messages"]
-        if len(messages) <= self.recent_messages * 2:
-            return
-        old, session["messages"] = messages[:-self.recent_messages], messages[-self.recent_messages:]
-        try:
-            # 第二版优先让模型输出四类结构化状态，避免普通摘要遗漏“未完成事项”。
-            session["summary"] = self.client.summarize(session["summary"], old)
-            trace.append({"event": "structured_summary", "strategy": "llm_json"})
-        except Exception as exc:
-            # API 不可用或 JSON 不合法时，使用确定性文本摘要作为兜底。
-            facts = [f"{item['role']}: {item['content'][:160]}" for item in old if item["role"] in {"user", "assistant"} and item.get("content")]
-            session["summary"] = (session["summary"] + "\n" + "\n".join(facts))[-2000:]
-            trace.append({"event": "structured_summary", "strategy": "fallback", "error": str(exc)})
+            self.store.finish_session(user_id, session_id, session, outcome)
 
     def _explicit_memory(self, user_id: str, text: str) -> str | None:
-        match = re.search(r"(?:请)?记住[：:,，\s]*(.+)", text)
+        match = re.match(r"\s*(?:请)?记住[：:,，\s]*(.+)", text)
         if match:
             memory = match.group(1).strip("。！! ")
             if memory:

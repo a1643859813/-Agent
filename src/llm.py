@@ -16,21 +16,35 @@ class DeepSeekClient:
     def __init__(self, api_key: str | None = None, base_url: str | None = None, model: str | None = None) -> None:
         self.api_key = api_key or os.getenv("DEEPSEEK_API_KEY")
         self.base_url = (base_url or os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")).rstrip("/")
-        self.model = model or os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+        self.model = model or os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
 
-    def _request(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def _request(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, *, emit=None) -> dict[str, Any]:
         if not self.api_key:
             raise RuntimeError("Missing DEEPSEEK_API_KEY. Copy .env.example values into your environment.")
         payload: dict[str, Any] = {"model": self.model, "messages": messages, "temperature": 0.2}
         if tools is not None:
             # 传入工具 Schema 后，DeepSeek 才能返回 OpenAI-compatible tool_calls。
             payload.update({"tools": tools, "tool_choice": "auto"})
+        if emit is not None:
+            payload["stream"] = True
+        if self.model.startswith("deepseek-v4"):
+            payload["thinking"] = {"type": "disabled"}
         request = urllib.request.Request(f"{self.base_url}/chat/completions", data=json.dumps(payload).encode(), headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
-                return json.loads(response.read())
+                if emit is not None:
+                    return read_stream(response, emit)
+                data = json.loads(response.read())
+                choice = data["choices"][0]
+                if choice.get("finish_reason") not in (None, "stop", "tool_calls"):
+                    raise RuntimeError("Incomplete model response")
+                return data
         except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"DeepSeek API failed ({exc.code}): {exc.read().decode(errors='replace')}") from exc
+            raise RuntimeError(f"DeepSeek API failed (HTTP {exc.code})") from exc
+
+    def stream_chat(self, messages, tools, emit):
+        message = self._request(messages, tools, emit=emit)
+        return ToolCallParser.parse(message, allow_text_calls=False)
 
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> LLMReply:
         return ToolCallParser.parse(self._request(messages, tools)["choices"][0]["message"])
@@ -45,6 +59,46 @@ class DeepSeekClient:
         return StructuredSummary.normalise(content)
 
 
+def read_stream(lines, emit):
+    """Accumulate fragmented function arguments by index before executing any tool."""
+    parts, calls = [], {}
+    finish = None
+    for raw in lines:
+        line = raw.decode("utf-8").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            if finish not in ("stop", "tool_calls") or bool(calls) != (finish == "tool_calls"):
+                raise ValueError("Incomplete streaming response")
+            return {"content": "".join(parts), "tool_calls": [calls[i] for i in sorted(calls)]}
+        packet = json.loads(data)
+        if "error" in packet:
+            raise RuntimeError("Streaming API error")
+        if not packet.get("choices"):
+            continue
+        if finish is not None:
+            raise ValueError("Unexpected model data after finish")
+        choice = packet["choices"][0]
+        delta = choice.get("delta") or {}
+        finish = choice.get("finish_reason") or finish
+        if delta.get("content"):
+            parts.append(delta["content"])
+            emit(parts[-1])
+        for piece in delta.get("tool_calls", []):
+            if type(piece.get("index")) is not int or piece["index"] < 0:
+                raise ValueError("Invalid tool index")
+            call = calls.setdefault(piece["index"], {"function": {"name": "", "arguments": ""}})
+            if piece.get("id"):
+                if call.get("id", piece["id"]) != piece["id"]:
+                    raise ValueError("Conflicting tool call IDs")
+                call["id"] = piece["id"]
+            fn = piece.get("function") or {}
+            for key in ("name", "arguments"):
+                call["function"][key] += fn.get(key) or ""
+    raise ValueError("Stream closed before [DONE]")
+
+
 class StructuredSummary:
     KEYS = ("goals", "conclusions", "open_items", "preferences")
 
@@ -55,20 +109,30 @@ class StructuredSummary:
         value = json.loads(clean)
         if not isinstance(value, dict):
             raise ValueError("summary is not a JSON object")
+        if any(not isinstance(value.get(key, []), list) for key in cls.KEYS):
+            raise ValueError("summary fields must be arrays")
         result = {key: [str(item) for item in value.get(key, [])][:8] for key in cls.KEYS}
         return json.dumps(result, ensure_ascii=False)
 
 
 class ToolCallParser:
     @staticmethod
-    def parse(message: dict[str, Any]) -> LLMReply:
+    def parse(message: dict[str, Any], *, allow_text_calls=True) -> LLMReply:
         calls = []
         for call in message.get("tool_calls") or []:
             # 标准 function calling：解析模型给出的工具名和 JSON 参数。
             fn = call["function"]
-            calls.append(ToolCall(call.get("id", f"call_{len(calls)}"), fn["name"], json.loads(fn.get("arguments") or "{}")))
+            cid = call.get("id")
+            if not isinstance(cid, str) or not cid.strip() or any(c.id == cid for c in calls):
+                raise ValueError("Missing or duplicate tool call ID")
+            args = json.loads(fn.get("arguments") or "{}")
+            if not isinstance(args, dict) or not isinstance(fn.get("name"), str) or not fn["name"].strip():
+                raise ValueError("Invalid tool name or arguments")
+            calls.append(ToolCall(cid, fn["name"], args))
         content = message.get("content") or ""
-        if not calls:
+        if not calls and not content.strip():
+            raise ValueError("Empty model response")
+        if not calls and allow_text_calls:
             # 兼容模型偶尔以 Markdown JSON 而非原生 tool_calls 输出的情况。
             match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.S)
             if match:

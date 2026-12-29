@@ -47,12 +47,12 @@ class AsyncTaskManager:
             return work(task.cancel_event)
 
         def complete(future: Future) -> None:
-            # 后台任务结束后写入所属 session 的事件；下次交互可读取并通知用户。
+            # 事件先写入所属会话，再由 Store 通知活动窗口。
             try:
                 task.result = future.result()
                 task.status = "completed"
                 event = {"type": "task_completed", "task_id": task.task_id, "name": name, "result": task.result}
-            except (TaskCancelled, Exception) as exc:
+            except Exception as exc:
                 task.status = "cancelled" if isinstance(exc, TaskCancelled) or task.cancel_event.is_set() else "failed"
                 event = {"type": f"task_{task.status}", "task_id": task.task_id, "name": name, "error": str(exc)}
             self.store.add_event(user_id, session_id, event)

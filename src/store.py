@@ -1,9 +1,18 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from threading import RLock
-from typing import Any
+from typing import Any, Callable
+
+
+def session_key(user_id: str, session_id: str) -> str:
+    # Keep V2 keys for ordinary IDs, encode ambiguous pairs separately.
+    if ":" in user_id or ":" in session_id:
+        return "pair-" + json.dumps([user_id, session_id]).encode().hex()
+    return f"{user_id}:{session_id}"
 
 
 class JsonStore:
@@ -12,18 +21,46 @@ class JsonStore:
     def __init__(self, path: str | Path = "data/agent_state.json") -> None:
         self.path = Path(path)
         self.lock = RLock()
+        self.on_event: Callable[[str, str, dict], None] | None = None
         self.data: dict[str, Any] = {"sessions": {}, "user_memories": {}, "todos": {}}
         if self.path.exists():
             self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
+            # 单进程重启后旧执行者已消失。写操作可能已生效，不能自动重放。
+            for old_key, session in list(self.data["sessions"].items()):
+                key = session_key(session["user_id"], session["session_id"])
+                if key != old_key:
+                    self.data["sessions"][key] = self.data["sessions"].pop(old_key)
+                    if old_key in self.data["todos"]:
+                        self.data["todos"][key] = self.data["todos"].pop(old_key)
+                if session.get("status") in ("busy", "running", "waiting_tool"):
+                    session.setdefault("events", []).append({
+                        "type": "run_interrupted", "input": session.get("active_input"),
+                        "message": "上次执行被中断，请先核对已有操作。"})
+                    session.update(status="idle", last_run="interrupted", active_input=None)
+                    messages = session["messages"]
+                    for i in reversed(range(len(messages))):
+                        calls = messages[i].get("tool_calls")
+                        if calls:
+                            if {c["id"] for c in calls} != {m.get("tool_call_id") for m in messages[i+1:]}:
+                                del messages[i:]
+                            break
+                        if messages[i]["role"] != "tool":
+                            break
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        #先建目录防报错，再把字典变 JSON 字符串，最后写进文件——这就是 Agent 状态的"存档"功能。
-        self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = NamedTemporaryFile("w", encoding="utf-8", dir=self.path.parent, delete=False)
+        staging = Path(tmp.name)
+        try:
+            with tmp:
+                json.dump(self.data, tmp, ensure_ascii=False, indent=2)
+            staging.replace(self.path)
+        finally:
+            staging.unlink(missing_ok=True)
 
     def session(self, user_id: str, session_id: str) -> dict[str, Any]:
         # session 短期上下文的隔离边界：同一 user 的不同窗口也不会串数据。
-        key = f"{user_id}:{session_id}"
+        key = session_key(user_id, session_id)
         with self.lock:
             session = self.data["sessions"].setdefault(key, {"user_id": user_id, "session_id": session_id, "summary": "", "messages": []})
             # Migration defaults for data written by v1.
@@ -34,26 +71,39 @@ class JsonStore:
 
     def save_session(self, session: dict[str, Any]) -> None:
         with self.lock:
-            self.data["sessions"][f"{session['user_id']}:{session['session_id']}"] = session
+            self.data["sessions"][session_key(session["user_id"], session["session_id"])] = session
             self._save()
 
     def claim_session(self, user_id: str, session_id: str, user_input: str) -> bool:
         """Claim an idle session; otherwise persist the new message in its FIFO queue."""
         with self.lock:
             session = self.session(user_id, session_id)
-            if session["status"] == "busy":
+            if session["status"] != "idle" or session["pending_inputs"]:
                 # FIFO 队列仅保存用户输入；执行时再按当时最新 Context 调用模型。
                 session["pending_inputs"].append(user_input)
                 self._save()
                 return False
-            session["status"] = "busy"
+            session.update(status="running", active_input=user_input)
             self._save()
             return True
 
-    def finish_session(self, user_id: str, session_id: str) -> None:
+    def snapshot(self, user_id: str, session_id: str) -> dict:
+        with self.lock:
+            source = self.session(user_id, session_id)
+            return deepcopy({k: source.get(k, []) for k in ("messages", "summary", "tool_facts")})
+
+    def tool_phase(self, user_id: str, session_id: str, waiting: bool) -> None:
+        with self.lock:
+            self.session(user_id, session_id)["status"] = "waiting_tool" if waiting else "running"
+            self._save()
+
+    def finish_session(self, user_id: str, session_id: str, history=None, outcome="completed") -> None:
         with self.lock:
             session = self.session(user_id, session_id)
-            session["status"] = "idle"
+            # 只合并本轮历史，保留并发到达的输入和任务事件。
+            if history is not None:
+                session.update(history)
+            session.update(status="idle", last_run=outcome, active_input=None)
             self._save()
 
     def claim_next_input(self, user_id: str, session_id: str) -> str | None:
@@ -61,8 +111,8 @@ class JsonStore:
             session = self.session(user_id, session_id)
             if session["status"] != "idle" or not session["pending_inputs"]:
                 return None
-            session["status"] = "busy"
             value = session["pending_inputs"].pop(0)
+            session.update(status="running", active_input=value)
             self._save()
             return value
 
@@ -70,11 +120,13 @@ class JsonStore:
         with self.lock:
             self.session(user_id, session_id)["events"].append(event)
             self._save()
+        if self.on_event:
+            self.on_event(user_id, session_id, event)
 
     def list_events(self, user_id: str, session_id: str, clear: bool = False) -> list[dict[str, Any]]:
         with self.lock:
             events = list(self.session(user_id, session_id)["events"])
-            if clear:
+            if clear and events:
                 self.session(user_id, session_id)["events"] = []
                 self._save()
             return events
@@ -96,7 +148,7 @@ class JsonStore:
 
     def add_todo(self, user_id: str, session_id: str, task: str) -> dict[str, Any]:
         with self.lock:
-            key = f"{user_id}:{session_id}"
+            key = session_key(user_id, session_id)
             todos = self.data["todos"].setdefault(key, [])
             item = {"id": len(todos) + 1, "task": task, "done": False}
             todos.append(item)
@@ -104,4 +156,4 @@ class JsonStore:
             return item
 
     def list_todos(self, user_id: str, session_id: str) -> list[dict[str, Any]]:
-        return self.data["todos"].get(f"{user_id}:{session_id}", [])
+        return self.data["todos"].get(session_key(user_id, session_id), [])
